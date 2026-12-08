@@ -305,3 +305,126 @@ func attr(attrs []attribute.KeyValue, key attribute.Key) *attribute.Value {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func TestCacheSpan(t *testing.T) {
+	tests := []struct {
+		name    string
+		usn     UpdateSpanName
+		header  http.Header
+		wantHit bool
+		wantOp  string
+		want    bool
+	}{
+		{name: "a hit", usn: UpdateSpanName{CacheSpan: true, CacheName: "Souin"}, header: http.Header{"Cache-Status": {"Souin; hit; ttl=10"}}, wantHit: true, want: true},
+		{name: "a miss with the operation for Sentry", usn: UpdateSpanName{CacheSpan: true, CacheName: "Souin", CacheSpanOp: "cache.get"}, header: http.Header{"Cache-Status": {"Souin; fwd=uri-miss; stored"}}, wantOp: "cache.get", want: true},
+		{name: "off by default", header: http.Header{"Cache-Status": {"Souin; hit"}}},
+		{name: "no cache status, no span", usn: UpdateSpanName{CacheSpan: true, CacheName: "Souin"}},
+		{name: "another cache", usn: UpdateSpanName{CacheSpan: true, CacheName: "Souin"}, header: http.Header{"Cache-Status": {"CDN; hit"}}},
+		{name: "a bypassed request is no cache read", usn: UpdateSpanName{CacheSpan: true, CacheName: "Souin"}, header: http.Header{"Cache-Status": {"Souin; fwd=bypass; detail=IS-MUTATION-REQUEST"}}},
+		{name: "the cache is named by the member, not the first", usn: UpdateSpanName{CacheSpan: true, CacheName: "Souin"}, header: http.Header{"Cache-Status": {"Origin; fwd=miss, Souin; hit"}}, wantHit: true, want: true},
+		{name: "without cache.hit on the request span", usn: UpdateSpanName{CacheSpan: true, CacheName: "Souin", DisableCacheHit: true}, header: http.Header{"Cache-Status": {"Souin; hit"}}, wantHit: true, want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			usn := tt.usn
+			provision(t, &usn)
+
+			recorder := tracetest.NewSpanRecorder()
+			tracer := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)).Tracer("test")
+			ctx, span := tracer.Start(context.Background(), "original")
+
+			req := httptest.NewRequest(http.MethodGet, "/airlines?q=secret", nil).WithContext(ctx)
+			if err := usn.ServeHTTP(httptest.NewRecorder(), req, upstream(tt.header, nil)); err != nil {
+				t.Fatal(err)
+			}
+			span.End()
+
+			ended := recorder.Ended()
+			if !tt.want {
+				if len(ended) != 1 {
+					t.Fatalf("got %d ended spans, want only the request's", len(ended))
+				}
+				return
+			}
+			if len(ended) != 2 {
+				t.Fatalf("got %d ended spans, want the cache's and the request's", len(ended))
+			}
+			child := ended[0]
+			if child.Name() != "get Souin" {
+				t.Errorf("name = %q", child.Name())
+			}
+			if child.Parent().SpanID() != span.SpanContext().SpanID() {
+				t.Error("the cache span is not a child of the request's")
+			}
+			got := map[string]attribute.Value{}
+			for _, kv := range child.Attributes() {
+				got[string(kv.Key)] = kv.Value
+			}
+			if got["cache.pool"].AsString() != "Souin" || got["cache.operation.name"].AsString() != "get" {
+				t.Errorf("attributes = %v", got)
+			}
+			if got["cache.hit"].AsBool() != tt.wantHit {
+				t.Errorf("cache.hit = %v, want %v", got["cache.hit"].AsBool(), tt.wantHit)
+			}
+			if _, ok := got["cache.key"]; ok {
+				t.Errorf("cache.key is set without cache_span_key")
+			}
+			if op, ok := got["sentry.op"]; (tt.wantOp != "") != ok || (ok && op.AsString() != tt.wantOp) {
+				t.Errorf("sentry.op = %v, want %q", op, tt.wantOp)
+			}
+		})
+	}
+}
+
+func TestUnmarshalCacheSpan(t *testing.T) {
+	var got UpdateSpanName
+	if err := got.UnmarshalCaddyfile(caddyfile.NewTestDispenser("update_span_name {\ncache_span on\ncache_span_op cache.get\n}")); err != nil {
+		t.Fatal(err)
+	}
+	if !got.CacheSpan || got.CacheSpanOp != "cache.get" {
+		t.Fatalf("got %+v", got)
+	}
+	for _, bad := range []string{"update_span_name {\ncache_span maybe\n}", "update_span_name {\ncache_span_op\n}"} {
+		var u UpdateSpanName
+		if err := u.UnmarshalCaddyfile(caddyfile.NewTestDispenser(bad)); err == nil {
+			t.Errorf("%q: expected an error", bad)
+		}
+	}
+}
+
+func TestCacheSpanKeyIsThePathBeforeTheChainRewroteIt(t *testing.T) {
+	usn := UpdateSpanName{CacheSpan: true, CacheName: "Souin", CacheSpanKey: true}
+	provision(t, &usn)
+
+	recorder := tracetest.NewSpanRecorder()
+	tracer := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)).Tracer("test")
+	ctx, span := tracer.Start(context.Background(), "original")
+	req := httptest.NewRequest(http.MethodGet, "/airlines?q=secret", nil).WithContext(ctx)
+	rewrite := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		r.URL.Path = "/rewritten"
+		w.Header()["Cache-Status"] = []string{"Souin; hit"}
+		return nil
+	})
+	if err := usn.ServeHTTP(httptest.NewRecorder(), req, rewrite); err != nil {
+		t.Fatal(err)
+	}
+	span.End()
+
+	for _, kv := range recorder.Ended()[0].Attributes() {
+		if kv.Key == "cache.key" {
+			if got := kv.Value.AsStringSlice(); len(got) != 1 || got[0] != "/airlines" {
+				t.Fatalf("cache.key = %v, want [/airlines]", got)
+			}
+			return
+		}
+	}
+	t.Fatal("cache.key missing")
+}
+
+func TestValidateCacheSpanNeedsACacheName(t *testing.T) {
+	usn := UpdateSpanName{CacheSpan: true, HeaderName: "X-Span-Name"}
+	if err := usn.Validate(); err == nil {
+		t.Fatal("expected an error: the span is named after a cache the config does not name")
+	}
+}
