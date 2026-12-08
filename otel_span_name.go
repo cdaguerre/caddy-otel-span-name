@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -27,6 +28,8 @@ const (
 	CacheHitAttribute = attribute.Key("cache.hit")
 
 	cacheStatusHeader = "Cache-Status" // already in canonical form
+
+	tracerName = "github.com/cdaguerre/caddy-otel-span-name"
 )
 
 func init() {
@@ -49,6 +52,22 @@ type UpdateSpanName struct {
 
 	// DisableCacheHit turns off the cache.hit span attribute.
 	DisableCacheHit bool `json:"disable_cache_hit,omitempty"`
+
+	// CacheSpan adds a child span for each response the cache reports on (a
+	// `get <cache>` client span: cache.pool, cache.operation.name, cache.hit,
+	// cache.key), the way a cache read of the application is traced, so that
+	// backends with a cache view (Sentry's Caches) list the HTTP cache too.
+	CacheSpan bool `json:"cache_span,omitempty"`
+
+	// CacheSpanKey puts the request path on that span as `cache.key` (a one-item
+	// string array, as Sentry reads it). Off by default: a path can carry an
+	// identifier or a token, and is unbounded as an attribute value.
+	CacheSpanKey bool `json:"cache_span_key,omitempty"`
+
+	// CacheSpanOp is set as the `sentry.op` attribute of that span, for a
+	// backend that reads the operation from there (e.g. "cache.get"). Empty:
+	// not set.
+	CacheSpanOp string `json:"cache_span_op,omitempty"`
 
 	headerKey string
 	logger    *zap.Logger
@@ -78,6 +97,11 @@ func (usn *UpdateSpanName) Validate() error {
 	if !httpguts.ValidHeaderFieldName(usn.HeaderName) {
 		return fmt.Errorf("invalid header name %q", usn.HeaderName)
 	}
+	// The span is named and pooled after the cache, and that comes from a
+	// response header: an upstream must not choose it.
+	if usn.CacheSpan && usn.CacheName == "" {
+		return fmt.Errorf("cache_span needs cache_name: the span is named after that cache")
+	}
 	return nil
 }
 
@@ -85,6 +109,12 @@ func (usn *UpdateSpanName) Validate() error {
 // then renames the current span from the configured response header and sets
 // cache.hit from the Cache-Status response header.
 func (usn *UpdateSpanName) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	var startedAt time.Time
+	var key string
+	if usn.CacheSpan {
+		// Before the chain: a handler inside it may rewrite the URL.
+		startedAt, key = time.Now(), r.URL.Path
+	}
 	err := next.ServeHTTP(w, r)
 
 	// Unsampled or absent spans drop every change: skip the header work.
@@ -105,13 +135,44 @@ func (usn *UpdateSpanName) ServeHTTP(w http.ResponseWriter, r *http.Request, nex
 		}
 	}
 
-	if !usn.DisableCacheHit {
-		if hit, found := cacheHit(header[cacheStatusHeader], usn.CacheName); found {
-			span.SetAttributes(CacheHitAttribute.Bool(hit))
+	if !usn.DisableCacheHit || usn.CacheSpan {
+		if status := cacheStatus(header[cacheStatusHeader], usn.CacheName); status.found {
+			if !usn.DisableCacheHit {
+				span.SetAttributes(CacheHitAttribute.Bool(status.hit))
+			}
+			// A request the cache did not look at (a mutation, a bypass) is no cache read.
+			if usn.CacheSpan && !status.bypass {
+				usn.cacheSpan(r, span, status, key, startedAt)
+			}
 		}
 	}
 
 	return err
+}
+
+// cacheSpan records the cache's answer as a child client span of the request's,
+// from the start of the handler to now: what the handler took, the response
+// included (a miss includes the upstream's time, and its spans overlap this one).
+func (usn *UpdateSpanName) cacheSpan(r *http.Request, parent trace.Span, status cacheAnswer, key string, startedAt time.Time) {
+	attrs := []attribute.KeyValue{
+		attribute.String("cache.pool", status.name),
+		attribute.String("cache.operation.name", "get"),
+		CacheHitAttribute.Bool(status.hit),
+	}
+	if usn.CacheSpanKey {
+		attrs = append(attrs, attribute.StringSlice("cache.key", []string{key}))
+	}
+	if usn.CacheSpanOp != "" {
+		attrs = append(attrs, attribute.String("sentry.op", usn.CacheSpanOp))
+	}
+	_, child := parent.TracerProvider().Tracer(tracerName).Start(
+		trace.ContextWithSpan(r.Context(), parent),
+		"get "+status.name,
+		trace.WithTimestamp(startedAt),
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attrs...),
+	)
+	child.End()
 }
 
 // firstValue returns the first value of a header by its canonical key, without
@@ -131,30 +192,56 @@ func firstValue(h http.Header, canonicalKey string) string {
 // key containing ',' or ';' splits into extra, hit-less fragments; those never
 // hide the real member's `hit` parameter.
 func cacheHit(values []string, cacheName string) (hit, found bool) {
+	status := cacheStatus(values, cacheName)
+
+	return status.hit, status.found
+}
+
+// cacheAnswer is what a Cache-Status header says: the cache it is from (the
+// first member that is one), whether it hit, and whether the cache bypassed
+// the request (`fwd=bypass`: a mutation, a request it does not cache).
+type cacheAnswer struct {
+	name               string
+	hit, found, bypass bool
+}
+
+func cacheStatus(values []string, cacheName string) cacheAnswer {
+	var answer cacheAnswer
 	for _, value := range values {
 		for value != "" {
 			var member string
 			member, value, _ = strings.Cut(value, ",")
 
-			name, params, _ := strings.Cut(member, ";")
-			name = strings.TrimSpace(name)
-			if name == "" || (cacheName != "" && name != cacheName) {
+			memberName, params, _ := strings.Cut(member, ";")
+			memberName = strings.TrimSpace(memberName)
+			if memberName == "" || (cacheName != "" && memberName != cacheName) {
 				continue
 			}
-			found = true
+			if !answer.found {
+				answer.name = memberName
+			}
+			answer.found = true
 			if hasHitParam(params) {
-				return true, true
+				answer.hit = true
+				return answer
+			}
+			if hasParam(params, "fwd=bypass") {
+				answer.bypass = true
 			}
 		}
 	}
-	return false, found
+	return answer
 }
 
 func hasHitParam(params string) bool {
+	return hasParam(params, "hit")
+}
+
+func hasParam(params, want string) bool {
 	for params != "" {
 		var param string
 		param, params, _ = strings.Cut(params, ";")
-		if strings.TrimSpace(param) == "hit" {
+		if strings.TrimSpace(param) == want {
 			return true
 		}
 	}
@@ -166,6 +253,9 @@ func hasHitParam(params string) bool {
 //	update_span_name [<header>] {
 //		cache_name <name>
 //		cache_hit  on|off
+//		cache_span on|off
+//		cache_span_key on|off
+//		cache_span_op <sentry.op>
 //	}
 func (usn *UpdateSpanName) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	d.Next() // consume directive name
@@ -187,6 +277,35 @@ func (usn *UpdateSpanName) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.ArgErr()
 			}
 			usn.CacheName = d.Val()
+		case "cache_span":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			switch d.Val() {
+			case "on":
+				usn.CacheSpan = true
+			case "off":
+				usn.CacheSpan = false
+			default:
+				return d.Errf("cache_span: expected on or off, got %q", d.Val())
+			}
+		case "cache_span_key":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			switch d.Val() {
+			case "on":
+				usn.CacheSpanKey = true
+			case "off":
+				usn.CacheSpanKey = false
+			default:
+				return d.Errf("cache_span_key: expected on or off, got %q", d.Val())
+			}
+		case "cache_span_op":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			usn.CacheSpanOp = d.Val()
 		case "cache_hit":
 			if !d.NextArg() {
 				return d.ArgErr()
